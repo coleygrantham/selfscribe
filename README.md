@@ -25,7 +25,7 @@ Claude Code prompt fires hands-free.
 2. Clone and install:
 
    ```powershell
-   git clone https://github.com/coulditbecoley/selfscribe
+   git clone https://github.com/coleygrantham/selfscribe
    cd selfscribe
    python -m venv .venv
    .venv\Scripts\pip install -e .[dev]
