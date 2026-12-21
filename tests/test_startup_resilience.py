@@ -127,7 +127,7 @@ def test_live_forced_transcription_error_keeps_listening(tts_wav):
     )
     env = dict(os.environ, SELFSCRIBE_CONFIG=str(bad_cfg))
     proc = subprocess.Popen(
-        [os.path.join(".venv", "Scripts", "python.exe"), "-m", "selfscribe", "run",
+        [sys.executable, "-m", "selfscribe", "run",
          "--fake-audio", str(wav), "--no-tray"],
         env=env,
         cwd=str(Path(__file__).parents[1]),

@@ -3,8 +3,10 @@
 import importlib.util
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+
+from selfscribe import notices
 
 log = logging.getLogger("selfscribe")
 
@@ -28,6 +30,10 @@ class TranscriptionError(Exception):
 class BackendUnavailable(TranscriptionError):
     """Outage-type failure (timeout, unreachable, 5xx, rate limit) where
     another backend could still succeed. Not raised for a bad key or request."""
+
+
+class RateLimited(BackendUnavailable):
+    """This model's quota is used up; another model may still have some."""
 
 
 def vocab_prompt(vocab: list[str]) -> str:
@@ -68,7 +74,9 @@ def _term_pattern(term: str) -> str | None:
     return r"\b" + r"\s?".join(re.escape(p) for p in parts) + r"\b"
 
 
-def apply_vocab_fixes(text: str, vocab: list[str], fuzzy: bool = True) -> str:
+def apply_vocab_fixes(
+    text: str, vocab: list[str], fuzzy: bool = True, never_fix: Iterable[str] = ()
+) -> str:
     """Deterministic post-STT repair toward the exact configured term forms.
 
     The initial_prompt bias gets the sound right but models still pick their
@@ -76,8 +84,9 @@ def apply_vocab_fixes(text: str, vocab: list[str], fuzzy: bool = True) -> str:
     'Cooley'). Two passes: (1) case/spacing repair of direct matches;
     (2) optional edit-distance-1 repair, capitalized tokens only, so common
     lowercase words are never touched. The fuzzy pass trades a rare false
-    positive (a real 'Corey' near vocab 'Coley') for reliable proper-noun
-    repair — [vocab].fuzzy = false turns it off. Zero latency, any backend.
+    positive for reliable proper-noun repair: list real names it should leave
+    alone in [vocab].never_fix, or turn it off with [vocab].fuzzy = false.
+    Zero latency, any backend.
     """
     for term in vocab:
         pattern = _term_pattern(term)
@@ -86,12 +95,15 @@ def apply_vocab_fixes(text: str, vocab: list[str], fuzzy: bool = True) -> str:
     if not fuzzy:
         return text
     terms_by_lower = {t.lower(): t for t in vocab if " " not in t and t.isalnum()}
+    protected = {name.lower() for name in never_fix}
 
     def fix_token(match: re.Match) -> str:
         token = match.group(0)
         low = token.lower()
         if low in terms_by_lower:  # already a vocab term — immune to fuzzy rewrite
             return terms_by_lower[low]
+        if low in protected:
+            return token
         for term_low, term in terms_by_lower.items():
             if len(term_low) >= 4 and _edit_distance(low, term_low) == 1:
                 return term
@@ -100,35 +112,70 @@ def apply_vocab_fixes(text: str, vocab: list[str], fuzzy: bool = True) -> str:
     return re.sub(r"\b[A-Z][A-Za-z]+\b", fix_token, text)
 
 
-def get_transcriber(cfg) -> Callable[..., Transcript]:
-    """Backend-agnostic transcribe(clip) from config — the SS-9 interface."""
-    prompt = vocab_prompt(cfg.vocab)
-    if cfg.stt_backend == "local":
-        from selfscribe.stt import local as backend_mod
+def _groq(clip, cfg, prompt: str) -> Transcript:
+    """Groq, moving to its other Whisper model when the first is rate limited
+    (each model has its own daily quota)."""
+    from selfscribe.stt import groq
 
-        def raw(clip):
-            return backend_mod.transcribe(clip, cfg.local_model, initial_prompt=prompt)
-    else:
-        from selfscribe.stt import groq as backend_mod
+    models = [cfg.groq_model, *(m for m in groq.MODELS if m != cfg.groq_model)]
+    for i, model in enumerate(models):
+        try:
+            return groq.transcribe(clip, cfg.groq_api_key, initial_prompt=prompt, model=model)
+        except RateLimited as exc:
+            if i == len(models) - 1:
+                raise
+            log.info("%s Trying %s.", exc, models[i + 1])
+    raise AssertionError("unreachable")
 
-        def raw(clip):
+
+def _local(clip, cfg, prompt: str, **kw) -> Transcript:
+    from selfscribe.stt import local
+
+    return local.transcribe(
+        clip, cfg.local_model, initial_prompt=prompt, device=cfg.local_device, **kw
+    )
+
+
+def _groq_then_local(clip, cfg, prompt: str) -> Transcript:
+    try:
+        transcript = _groq(clip, cfg, prompt)
+    except BackendUnavailable as exc:
+        if not local_available():
+            raise
+        # a network blip or limit shouldn't lose the utterance
+        notices.report("stt", f"{exc} Using the local model for now.")
+        return _local(clip, cfg, prompt)
+    notices.clear("stt")
+    return transcript
+
+
+def _auto(clip, cfg, prompt: str) -> Transcript:
+    """Best available: GPU, then Groq, then CPU."""
+    if local_available():
+        from selfscribe.stt import local
+
+        if not cfg.groq_api_key:
+            return _local(clip, cfg, prompt)
+        if cfg.local_device != "cpu" and local.gpu_available():
             try:
-                return backend_mod.transcribe(
-                    clip, cfg.groq_api_key, initial_prompt=prompt, model=cfg.groq_model
-                )
-            except BackendUnavailable as exc:
-                if not local_available():
-                    raise
-                # a network blip shouldn't lose the utterance: finish it
-                # offline (first fallback pays the local model load)
-                log.warning("%s Falling back to local whisper.", exc)
-                from selfscribe.stt import local
+                transcript = _local(clip, cfg, prompt, cpu_retry=False)
+                notices.clear("stt")
+                return transcript
+            except local.GpuError as exc:
+                notices.report("gpu", f"{exc}. Using Groq until you restart SelfScribe.")
+    return _groq_then_local(clip, cfg, prompt)
 
-                return local.transcribe(clip, cfg.local_model, initial_prompt=prompt)
+
+def get_transcriber(cfg) -> Callable[..., Transcript]:
+    """transcribe(clip) for the configured backend. 'local' never uploads."""
+    run = {"local": _local, "auto": _auto}.get(cfg.stt_backend, _groq_then_local)
+    prompt = vocab_prompt(cfg.vocab)
 
     def transcribe_with_vocab(clip) -> Transcript:
-        transcript = raw(clip)
-        transcript.text = apply_vocab_fixes(transcript.text, cfg.vocab, fuzzy=cfg.vocab_fuzzy)
+        transcript = run(clip, cfg, prompt)
+        transcript.text = apply_vocab_fixes(
+            transcript.text, cfg.vocab, fuzzy=cfg.vocab_fuzzy, never_fix=cfg.vocab_never_fix
+        )
         return transcript
 
     return transcribe_with_vocab

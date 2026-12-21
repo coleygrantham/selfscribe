@@ -5,14 +5,17 @@ clipboard. On Windows, terminals get Ctrl+Shift+V (Ctrl+V can be literal ^V
 in some shells) and everything else gets Ctrl+V. On macOS every app,
 terminals included, takes Cmd+V. If the paste keystroke can't be sent, fall
 back to typed injection (pynput .type()), which also serves paste-hostile
-fields. Only non-text clipboard content is lost on restore — documented v1
-tradeoff.
+fields. On Windows the whole clipboard survives (see winclip); on macOS only
+text does.
 """
 
+import contextlib
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from selfscribe.keystate import wait_modifiers_released
 
 IS_MAC = sys.platform == "darwin"
 
@@ -42,6 +45,24 @@ TERMINAL_PROCESSES = {
 PASTE_SETTLE_S = 0.05  # clipboard set -> paste keystroke (copy is synchronous)
 ENTER_DELAY_S = 0.2  # paste keystroke -> Enter, so the app sees paste then submit
 RESTORE_DELAY_S = 0.35  # paste keystroke -> clipboard restore (apps read it lazily)
+_ECHO_S = 0.1  # our keystrokes reach our own hotkey hook a moment later
+
+_sending_until = 0.0
+
+
+def sending_keys() -> bool:
+    """Are synthetic key events arriving now likely our own?"""
+    return time.monotonic() < _sending_until
+
+
+@contextlib.contextmanager
+def _sending():
+    global _sending_until
+    _sending_until = float("inf")
+    try:
+        yield
+    finally:
+        _sending_until = time.monotonic() + _ECHO_S
 
 
 @dataclass
@@ -49,6 +70,7 @@ class InjectionResult:
     method: str  # "paste" | "type"
     used_shift: bool = False
     clipboard_restored: bool = False
+    pasted_at: float | None = field(default=None, compare=False)  # time.perf_counter()
 
 
 def foreground_process_name() -> str:
@@ -108,19 +130,32 @@ class PynputKeys:
             mods = [self._key.cmd]  # Cmd+V everywhere; no shift variant on macOS
         else:
             mods = [self._key.ctrl] + ([self._key.shift] if use_shift else [])
-        for m in mods:
-            self._ctl.press(m)
-        self._ctl.press("v")
-        self._ctl.release("v")
-        for m in reversed(mods):
-            self._ctl.release(m)
+        with _sending():
+            for m in mods:
+                self._ctl.press(m)
+            self._ctl.press("v")
+            self._ctl.release("v")
+            for m in reversed(mods):
+                self._ctl.release(m)
 
     def type_text(self, text: str) -> None:
-        self._ctl.type(text)
+        with _sending():
+            self._ctl.type(text)
 
     def enter(self) -> None:
-        self._ctl.press(self._key.enter)
-        self._ctl.release(self._key.enter)
+        with _sending():
+            self._ctl.press(self._key.enter)
+            self._ctl.release(self._key.enter)
+
+
+def _default_clipboard():
+    if sys.platform == "win32":
+        from selfscribe import winclip
+
+        return winclip
+    import pyperclip
+
+    return pyperclip
 
 
 def inject_text(
@@ -131,12 +166,16 @@ def inject_text(
     clipboard=None,
     sleep=time.sleep,
     terminal_focused: bool | None = None,
+    wait_released=None,
 ) -> InjectionResult:
     """Deliver `text` to the focused app; optionally submit with Enter."""
+    if wait_released is None:  # tests with fake keys have nothing to wait for
+        wait_released = wait_modifiers_released if keys is None else lambda: None
     if keys is None:
         keys = PynputKeys()
     if clipboard is None:
-        import pyperclip as clipboard
+        clipboard = _default_clipboard()
+    wait_released()
 
     if method == "type":
         keys.type_text(text)
@@ -155,9 +194,12 @@ def inject_text(
     use_shift = terminal_focused and not IS_MAC
     clipboard.copy(text)
     sleep(PASTE_SETTLE_S)
+    wait_released()  # the next dictation may have started meanwhile
     try:
         keys.paste(use_shift)
-        result = InjectionResult(method="paste", used_shift=use_shift)
+        result = InjectionResult(
+            method="paste", used_shift=use_shift, pasted_at=time.perf_counter()
+        )
     except Exception:
         keys.type_text(text)
         result = InjectionResult(method="type")
@@ -166,6 +208,7 @@ def inject_text(
     waited = 0.0
     if press_enter:
         sleep(ENTER_DELAY_S)
+        wait_released()
         keys.enter()
         waited = ENTER_DELAY_S
     sleep(max(0.0, RESTORE_DELAY_S - waited))

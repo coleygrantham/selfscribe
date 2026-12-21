@@ -32,8 +32,9 @@ def test_haiku_request_shape_and_extraction(monkeypatch):
     out = haiku_clean("um so cleaned", "sk-ant-x")
     assert out == "Cleaned."
     body = captured["json"]
-    assert body["model"].startswith("claude-haiku-4-5")
-    assert body["temperature"] == 0.0
+    assert body["model"].startswith("claude-haiku-5-5")
+    assert body["thinking"] == {"type": "disabled"}
+    assert "temperature" not in body  # rejected by Haiku 5.5
     assert "Output ONLY the cleaned" in body["system"]
     # the transcript is delimited and preceded by a one-shot example so the
     # model treats it as data to clean, not an instruction to obey
@@ -93,6 +94,27 @@ def test_strip_enclosing_quotes_pairs_only():
     dual = '"ship it" or "hold off"'
     assert _strip_enclosing_quotes(dual) == dual
     assert _strip_enclosing_quotes("plain text") == "plain text"
+
+
+def test_haiku_early_stop_is_rejected(monkeypatch):
+    for stop in ("max_tokens", "refusal"):
+        body = {"content": [{"type": "text", "text": "half a sen"}], "stop_reason": stop}
+        use_haiku_handler(monkeypatch, lambda url, b=body, **kw: FakeResponse(200, b))
+        with pytest.raises(CleanupError, match=stop):
+            haiku_clean("half a sentence", "k")
+
+
+def test_rejected_key_pauses_cleanup_and_tells_the_user(monkeypatch):
+    from selfscribe import app as app_module
+    from selfscribe import notices
+
+    calls = []
+    use_haiku_handler(monkeypatch, lambda url, **kw: calls.append(1) or FakeResponse(401))
+    cfg = Config(cleanup_backend="haiku", anthropic_api_key="bad", groq_api_key="g")
+    assert app_module.clean_text("raw", cfg, "dictate") == "raw"
+    assert app_module.clean_text("raw", cfg, "dictate") == "raw"
+    assert len(calls) == 1  # not retried on every dictation
+    assert "401" in notices.current()
 
 
 def test_haiku_missing_key():
@@ -191,7 +213,7 @@ def test_live_ollama_cleanup_quality_and_locality(tts_wav):
     from selfscribe.audio import clip_from_wav_bytes
     from selfscribe.config import load_config
     from selfscribe.stt import get_transcriber
-    from selfscribe.stt.local import _get_model
+    from selfscribe.stt.local import _get_model, resolve
 
     cfg = load_config()
     cfg.stt_backend = "local"
@@ -202,7 +224,7 @@ def test_live_ollama_cleanup_quality_and_locality(tts_wav):
         pytest.skip(f"ollama unavailable: {exc}")
     assert probe
 
-    _get_model(cfg.local_model)  # warm whisper cache before cutting the network
+    _get_model(*resolve(cfg.local_model, cfg.local_device))  # warm before cutting the network
 
     real_connect = socket.socket.connect
 

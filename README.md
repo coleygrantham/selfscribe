@@ -133,8 +133,13 @@ needs an Apple Developer account) and Windows SmartScreen needs "Run anyway".
 - **Hold vs toggle**: `[hotkeys].mode = "hold"` is push-to-talk;
   `"toggle"` starts on one press and stops on the next (long-form dictation).
   Also switchable from the tray menu.
-- **Tray icon**: gray dot = listening, red dot = recording. Menu switches STT
-  backend (groq/local), hotkey mode, cleanup override, and quits.
+- **Tray icon**: blue = listening, red = recording, amber = something needs
+  attention (hover to see what). The menu switches STT backend, hotkey mode and
+  cleanup.
+- **Nothing gets lost**: the tray menu has **Copy last dictation** and **Retry
+  last dictation**. Both live in memory only.
+- **Logs**: `~/.selfscribe/selfscribe.log`, capped at 3 MB. It never contains
+  what you said.
 - **Blip guard**: presses under 300 ms or clips that are all silence are
   discarded with a soft beep — nothing is sent anywhere.
 - **Instant start**: the mic stream stays open while SelfScribe runs, so
@@ -144,15 +149,20 @@ needs an Apple Developer account) and Windows SmartScreen needs "Run anyway".
 
 ## Backends
 
-| | `[stt].backend = "groq"` | `[stt].backend = "local"` |
-|---|---|---|
-| Speed (short clip) | ~0.5–0.7 s | ~1–2 s after first load |
-| Cost | ~$0.04/hr of audio | $0 |
-| Privacy | audio → Groq API | never leaves the machine |
+| | `"groq"` | `"local"` on an NVIDIA GPU | `"local"` on CPU |
+|---|---|---|---|
+| Speed (short clip) | ~0.5 s | ~0.15 s | ~1 s |
+| Model | Whisper turbo | Whisper turbo | base.en |
+| Cost | ~$0.04/hr of audio, daily limit on free keys | $0 | $0 |
+| Privacy | audio goes to Groq | never leaves the machine | never leaves the machine |
 
-If Groq times out, is unreachable, rate-limits, or has a server error and
-the `local` extra is installed, that utterance finishes on local Whisper
-instead of being lost (a bad API key still surfaces as an error).
+`[stt].backend = "auto"` uses the GPU, then Groq, then the CPU. Install it with
+`pip install -e .[gpu]` (about 1 GB of video memory while running).
+
+If Groq times out, is unreachable, or has a server error, the utterance
+finishes on local Whisper when it's installed. When one Whisper model hits its
+Groq limit the other one is used, and nothing waits out a long limit.
+A bad API key still surfaces as an error.
 `[stt].groq_model = "whisper-large-v3"` trades ~3x the cost for better
 proper nouns.
 
@@ -188,6 +198,9 @@ phrases become document structure:
 | "new paragraph" | a blank line |
 | "scratch that" | deletes the current line back to its last break |
 | "code block" … "end code block" | a fenced ```` ``` ```` block |
+
+Say them with normal pauses; the punctuation Whisper adds is handled. Ordinary
+speech like "a new line of products" is left alone.
 
 Structural only by design — no "period"/"comma" word commands, which collide
 with ordinary speech (the cleanup pass handles punctuation). Turn it off with

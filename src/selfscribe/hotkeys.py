@@ -14,6 +14,8 @@ changes.
 import time
 from collections.abc import Callable
 
+from selfscribe import inject, keystate
+
 # Seconds after session start during which a more specific combo takes over.
 UPGRADE_GRACE_S = 0.35
 
@@ -52,6 +54,7 @@ class ComboTracker:
         on_stop: Callable[[str], None],
         on_upgrade: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        is_down: Callable[[str], bool | None] | None = None,
     ):
         if mode not in ("hold", "toggle"):
             raise ValueError(f"mode must be 'hold' or 'toggle', got {mode!r}")
@@ -61,11 +64,13 @@ class ComboTracker:
         self.on_stop = on_stop
         self.on_upgrade = on_upgrade
         self.clock = clock
+        self.is_down = is_down
         self.pressed: set[str] = set()
         self.active: str | None = None
         self._started_at = 0.0
 
     def handle(self, key: str, is_down: bool) -> None:
+        self._drop_stale(key)
         before = self._satisfied()
         if is_down:
             self.pressed.add(key)
@@ -76,6 +81,14 @@ class ComboTracker:
             self._handle_hold(newly)
         else:
             self._handle_toggle(newly, is_down)
+
+    def _drop_stale(self, current: str) -> None:
+        """Forget keys whose release we never saw (Win+L locks the screen
+        before the key-up arrives); otherwise Ctrl alone starts recording."""
+        if self.is_down is not None:
+            self.pressed = {
+                k for k in self.pressed if k == current or self.is_down(k) is not False
+            }
 
     def _satisfied(self) -> set[str]:
         return {t for t, keys in self.bindings.items() if keys <= self.pressed}
@@ -158,21 +171,25 @@ class HotkeyListener:
             "dictate": parse_combo(dictate_combo),
             "send": parse_combo(send_combo),
         }
-        self.tracker = ComboTracker(bindings, mode, on_start, on_stop, on_upgrade)
+        self.tracker = ComboTracker(
+            bindings, mode, on_start, on_stop, on_upgrade, is_down=keystate.is_down
+        )
         self._listener = None
 
     def start(self) -> None:
         from pynput import keyboard as pk  # lazy: installs a global OS hook
 
         self._listener = pk.Listener(
-            on_press=lambda key: self._on_event(key, True, pk.KeyCode),
-            on_release=lambda key: self._on_event(key, False, pk.KeyCode),
+            on_press=lambda key, injected: self._on_event(key, True, pk.KeyCode, injected),
+            on_release=lambda key, injected: self._on_event(key, False, pk.KeyCode, injected),
         )
         self._listener.start()
         self._listener.wait()
 
-    def _on_event(self, key, is_down: bool, keycode_type) -> None:
-        if key is None:
+    def _on_event(self, key, is_down: bool, keycode_type, injected: bool = False) -> None:
+        # Our own Ctrl+V must not end the next recording. Other synthetic
+        # keys (macro pads, remote desktop) are legitimate hotkey presses.
+        if key is None or (injected and inject.sending_keys()):
             return
         self.tracker.handle(pynput_key_name(key, keycode_type), is_down)
 

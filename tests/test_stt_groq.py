@@ -5,7 +5,7 @@ from conftest import FakeHttpClient, FakeResponse
 
 import selfscribe.stt.groq as groq_mod
 from selfscribe.audio import SAMPLE_RATE, Clip, clip_from_wav_bytes
-from selfscribe.stt import TranscriptionError
+from selfscribe.stt import RateLimited, TranscriptionError
 from selfscribe.stt.groq import transcribe
 
 
@@ -113,15 +113,35 @@ def test_5xx_retries_then_succeeds(monkeypatch):
     assert transcribe(make_clip(), "gsk_x", _sleep=lambda s: None).text == "back"
 
 
-def test_retry_after_is_capped(monkeypatch):
-    responses = [
-        FakeResponse(429, headers={"retry-after": "120"}),
-        FakeResponse(200, {"text": "x"}),
-    ]
-    sleeps = []
-    use_handler(monkeypatch, lambda url, **kw: responses.pop(0))
-    transcribe(make_clip(), "gsk_x", _sleep=sleeps.append)
-    assert sleeps == [groq_mod.MAX_RETRY_AFTER_S]
+def test_daily_limit_fails_at_once_and_blocks_only_that_model(monkeypatch):
+    calls, sleeps = [], []
+
+    def handler(url, **kw):
+        calls.append(kw["data"]["model"])
+        if kw["data"]["model"] == groq_mod.DEFAULT_MODEL:
+            return FakeResponse(429, headers={"retry-after": "864"})
+        return FakeResponse(200, {"text": "ok"})
+
+    use_handler(monkeypatch, handler)
+    for _ in range(2):
+        with pytest.raises(RateLimited, match="14 min"):
+            transcribe(make_clip(), "gsk_x", _sleep=sleeps.append)
+    assert sleeps == [] and len(calls) == 1  # no waiting, no second request
+    assert transcribe(make_clip(), "gsk_x", model="whisper-large-v3").text == "ok"
+
+
+def test_limited_model_switches_to_the_other(monkeypatch):
+    from selfscribe.config import Config
+    from selfscribe.stt import get_transcriber
+
+    def handler(url, **kw):
+        if kw["data"]["model"] == groq_mod.DEFAULT_MODEL:
+            return FakeResponse(429, headers={"retry-after": "864"})
+        return FakeResponse(200, {"text": "from the other model"})
+
+    use_handler(monkeypatch, handler)
+    out = get_transcriber(Config(groq_api_key="k"))(make_clip())
+    assert out.text == "from the other model" and out.backend == "groq"
 
 
 @pytest.mark.live

@@ -6,19 +6,27 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-from selfscribe.config import DEFAULT_CONFIG_DIR
+from selfscribe.config import data_dir
 
 log = logging.getLogger("selfscribe")
-ALLOWED_KEYS = {"ts", "backend", "ms", "chars", "target"}
+TIMING_KEYS = {"audio_ms", "cleanup_ms", "total_ms"}
+ALLOWED_KEYS = {"ts", "backend", "ms", "chars", "target"} | TIMING_KEYS
 
 
 def telemetry_path() -> Path:
-    return DEFAULT_CONFIG_DIR / "telemetry.jsonl"
+    return data_dir() / "telemetry.jsonl"
 
 
 def record_utterance(
-    backend: str, ms: float, chars: int, target: str, path: Path | None = None
+    backend: str,
+    ms: float,
+    chars: int,
+    target: str,
+    path: Path | None = None,
+    **timings: float | None,
 ) -> None:
+    """ms is speech-to-text alone; total_ms is key release to pasted, the wait
+    the user actually feels (it includes retries and fallbacks)."""
     entry = {
         "ts": datetime.now().isoformat(timespec="seconds"),
         "backend": backend,
@@ -26,6 +34,9 @@ def record_utterance(
         "chars": chars,
         "target": target,
     }
+    for key in TIMING_KEYS:
+        if timings.get(key) is not None:
+            entry[key] = round(timings[key], 1)
     try:
         path = path or telemetry_path()
         path.parent.mkdir(parents=True, exist_ok=True)

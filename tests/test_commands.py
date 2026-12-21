@@ -58,7 +58,35 @@ def test_command_words_inside_larger_words_are_not_matched():
 
 
 def test_whitespace_is_normalized_around_commands():
-    assert apply_commands("a   new line   b") == "a\nb"
+    assert apply_commands("x   new line   y") == "x\ny"
+
+
+@pytest.mark.parametrize(
+    "heard, expected",
+    [
+        ("First line, new line, second line.", "First line\nsecond line."),
+        ("Hello there. New line. Second line.", "Hello there.\nSecond line."),
+        ("Intro. New paragraph. Body.", "Intro.\n\nBody."),
+        ("First idea. Scratch that. Second idea.", "Second idea."),
+        ("Wrong. Scratch that, new line. Right.", "Right."),
+        ("Code block. x = 1. End code block.", "```\nx = 1.\n```"),
+    ],
+)
+def test_commands_survive_whisper_punctuation(heard, expected):
+    assert apply_commands(heard) == expected
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "We launched a new line of holsters.",
+        "It starts a new paragraph there.",
+        "Look at the code block below.",
+        "This is a brand new line.",
+    ],
+)
+def test_prose_is_not_a_command(prose):
+    assert apply_commands(prose) == prose
 
 
 def test_multiple_commands_in_sequence():

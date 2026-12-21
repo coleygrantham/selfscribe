@@ -31,11 +31,10 @@ def test_tray_idle_icon_matches_app_icon():
 
 
 def test_menu_actions_mutate_live_config(monkeypatch):
-    import sys
-    import types
+    import selfscribe.tray as tray_module
 
-    # the optional local backend may not be installed (CI); stub its import
-    monkeypatch.setitem(sys.modules, "faster_whisper", types.ModuleType("faster_whisper"))
+    # the optional local backend may not be installed (CI)
+    monkeypatch.setattr(tray_module, "local_available", lambda: True)
     modes = []
     cfg = Config(groq_api_key="k")
     tray = make_tray(cfg, on_mode=modes.append)

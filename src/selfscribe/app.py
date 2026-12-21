@@ -1,18 +1,22 @@
 """Application orchestrator: hotkey -> record -> transcribe -> (cleanup) -> inject.
 
-Hotkey callbacks arrive on the pynput listener thread; each finished clip is
-processed on its own worker thread so the listener never blocks. Only the
+Hotkey callbacks arrive on the pynput hook thread, which only queues them: a
+slow callback there lags every keystroke on the PC. One worker starts and
+stops the recorder in order; each finished clip gets its own thread. Only the
 'send' target presses Enter. Any per-utterance failure is a soft cue + log
 line, never a crash — the loop keeps listening.
 """
 
 import logging
+import logging.handlers
+import queue
 import sys
 import threading
 import time
 
+from selfscribe import notices
 from selfscribe.audio import Clip, Recorder
-from selfscribe.config import Config, ConfigError, load_config
+from selfscribe.config import Config, ConfigError, data_dir, load_config
 from selfscribe.hotkeys import HotkeyListener
 from selfscribe.inject import foreground_process_name, inject_text, is_terminal_focused
 from selfscribe.stt import Transcript, TranscriptionError
@@ -65,16 +69,23 @@ def sanitize_for_injection(text: str) -> str:
 def clean_text(text: str, cfg: Config, target: str) -> str:
     """Cleanup pass for targets that want it; raw text on any failure —
     pasting the uncleaned transcript beats pasting nothing."""
-    from selfscribe.cleanup import get_cleaner
+    from selfscribe.cleanup import CleanupKeyError, get_cleaner
 
-    cleaner = get_cleaner(cfg)
+    cleaner = None if cfg.cleanup_paused else get_cleaner(cfg)
     if cleaner is None:
         return text
     try:
-        return cleaner(text)
-    except Exception as exc:
-        log.warning("[%s] cleanup failed (%s) — injecting raw transcript", target, exc)
+        cleaned = cleaner(text)
+    except CleanupKeyError as exc:
+        cfg.cleanup_paused = True  # it can't recover: don't pay for it every time
+        notices.report("cleanup", f"Cleanup is off until you restart. {exc}")
         return text
+    except Exception as exc:
+        log.info("[%s] cleanup failed, using the raw transcript", target)
+        notices.report("cleanup", f"Cleanup failed, pasting raw text. {exc}")
+        return text
+    notices.clear("cleanup")
+    return cleaned
 
 
 def process_clip(clip: Clip, target: str, cfg: Config, inject=inject_text) -> str | None:
@@ -85,13 +96,18 @@ def process_clip(clip: Clip, target: str, cfg: Config, inject=inject_text) -> st
         log.info("empty transcript (%.0fms) — nothing to inject", transcript.ms)
         soft_cue()
         return None
+    cleanup_ms = None
     focused_app = foreground_process_name()
     if cfg.cleanup_enabled(target, app=focused_app):
+        started = time.perf_counter()
         text = clean_text(text, cfg, target)
+        cleanup_ms = (time.perf_counter() - started) * 1000
         from selfscribe.stt import apply_vocab_fixes
 
         # the cleanup LLM may re-case vocab terms; repair the final text too
-        text = apply_vocab_fixes(text, cfg.vocab, fuzzy=cfg.vocab_fuzzy)
+        text = apply_vocab_fixes(
+            text, cfg.vocab, fuzzy=cfg.vocab_fuzzy, never_fix=cfg.vocab_never_fix
+        )
     text = sanitize_for_injection(text)
     if not text:
         log.info("transcript was all control characters — nothing to inject")
@@ -112,12 +128,28 @@ def process_clip(clip: Clip, target: str, cfg: Config, inject=inject_text) -> st
         if not text:
             soft_cue()
             return None
-    inject(text, press_enter=(target == "send"))
-    log.info("[%s] %.0fms %s: %r", target, transcript.ms, transcript.backend, text)
+    result = inject(text, press_enter=(target == "send"))
+    pasted_at = getattr(result, "pasted_at", None)
+    total_ms = None
+    if pasted_at is not None and clip.released_at is not None:
+        total_ms = (pasted_at - clip.released_at) * 1000
+    # character count only: what was said never goes to the log
+    log.info("[%s] %.0fms %s: %d chars", target, transcript.ms, transcript.backend, len(text))
     from selfscribe.telemetry import record_utterance
 
-    record_utterance(transcript.backend, transcript.ms, len(text), target)
+    record_utterance(
+        transcript.backend,
+        transcript.ms,
+        len(text),
+        target,
+        audio_ms=clip.duration_ms,
+        cleanup_ms=cleanup_ms,
+        total_ms=total_ms,
+    )
     return text
+
+
+RETRY_HINT = "Right-click the tray icon and pick Retry last dictation."
 
 
 class App:
@@ -128,6 +160,10 @@ class App:
         # One clip at a time end-to-end: concurrent injections would race on
         # the shared clipboard inside inject_text's settle/restore sleeps.
         self._process_lock = threading.Lock()
+        self._control: queue.SimpleQueue = queue.SimpleQueue()
+        # Memory only, for the tray's "Copy last" and "Retry last"
+        self.last_clip: tuple[Clip, str] | None = None
+        self.last_text: str | None = None
         self.listener = self._build_listener(cfg.hotkey_mode)
 
     def _build_listener(self, mode: str) -> HotkeyListener:
@@ -135,8 +171,8 @@ class App:
             self.cfg.hotkey_dictate,
             self.cfg.hotkey_send,
             mode,
-            on_start=self._on_start,
-            on_stop=self._on_stop,
+            on_start=lambda target: self._control.put((self._on_start, target)),
+            on_stop=lambda target: self._control.put((self._on_stop, target)),
         )
 
     def set_hotkey_mode(self, mode: str) -> None:
@@ -167,16 +203,20 @@ class App:
         try:
             self.recorder.start()
             self._notify_recording(True)
+            notices.clear("mic")
             log.info("[%s] recording…", target)
         except Exception:
             log.exception("could not start recording")
+            notices.report("mic", "Can't open the microphone. Check that it's plugged in.")
             soft_cue()
 
     def _on_stop(self, target: str) -> None:
+        released_at = time.perf_counter()
         try:
             clip = self.recorder.stop()
         except Exception:
             log.exception("could not stop recording")
+            notices.report("mic", "The microphone stopped working mid-recording.")
             soft_cue()
             return
         finally:
@@ -185,6 +225,8 @@ class App:
             log.info("[%s] discarded (%s)", target, self.recorder.discard_reason)
             soft_cue()
             return
+        clip.released_at = released_at
+        self.last_clip = (clip, target)
         threading.Thread(
             target=self._process, args=(clip, target), daemon=True, name="selfscribe-clip"
         ).start()
@@ -192,19 +234,80 @@ class App:
     def _process(self, clip: Clip, target: str) -> None:
         try:
             with self._process_lock:
-                process_clip(clip, target, self.cfg)
+                text = process_clip(clip, target, self.cfg)
+            self.last_text = text or self.last_text
+            notices.clear("dictation")
         except TranscriptionError as exc:
             log.error("[%s] %s", target, exc)
+            notices.report("dictation", f"{exc} {RETRY_HINT}")
             soft_cue()
         except Exception:
             log.exception("[%s] unexpected failure — still listening", target)
+            notices.report("dictation", f"That dictation failed. {RETRY_HINT}")
             soft_cue()
 
+    def copy_last(self) -> None:
+        """Tray: put the last dictation on the clipboard."""
+        if self.last_text:
+            _copy_for_user(self.last_text)
+            notices.info("Last dictation copied.")
+        else:
+            notices.info("Nothing dictated yet.")
+
+    def retry_last(self) -> None:
+        """Tray: transcribe the last recording again. The result goes to the
+        clipboard, because opening the menu moved focus off the text field."""
+        if self.last_clip is None:
+            notices.info("Nothing recorded yet.")
+            return
+        clip, target = self.last_clip
+
+        def deliver(text: str, press_enter: bool = False) -> None:
+            _copy_for_user(text)
+
+        def work() -> None:
+            try:
+                with self._process_lock:
+                    text = process_clip(clip, target, self.cfg, inject=deliver)
+            except Exception as exc:
+                log.warning("retry failed: %s", exc)
+                notices.info(f"Retry failed. {exc}")
+                return
+            if text:
+                self.last_text = text
+                notices.clear("dictation")
+            notices.info("Copied. Paste it where you want it." if text else "No speech found.")
+
+        threading.Thread(target=work, daemon=True, name="selfscribe-retry").start()
+
+    def warm_local(self) -> None:
+        threading.Thread(
+            target=_warm_local_model, args=(self.cfg,), daemon=True, name="selfscribe-warm"
+        ).start()
+
+    def _control_loop(self) -> None:
+        while (item := self._control.get()) is not None:
+            action, target = item
+            try:
+                action(target)
+            except Exception:
+                log.exception("recorder control failed")
+
     def start(self) -> None:
+        threading.Thread(
+            target=self._control_loop, daemon=True, name="selfscribe-control"
+        ).start()
         self.listener.start()
 
     def stop(self) -> None:
         self.listener.stop()
+        self._control.put(None)
+
+
+def _copy_for_user(text: str) -> None:
+    import pyperclip
+
+    pyperclip.copy(text)
 
 
 class FakeRecorder(Recorder):
@@ -239,6 +342,10 @@ def _build_tray(app: App):
         from selfscribe.tray import Tray
 
         tray = Tray(app.cfg, on_quit=app.stop, on_mode_change=app.set_hotkey_mode)
+        tray.on_backend_change = app.warm_local
+        tray.on_copy_last = app.copy_last
+        tray.on_retry_last = app.retry_last
+        notices.subscribe(tray.on_notice)
         app.on_recording_change = tray.set_recording
         return tray
     except Exception:
@@ -250,11 +357,11 @@ def warm_connections(cfg: Config) -> None:
     """Refresh the pooled HTTPS connections while the user is still talking,
     so the post-release requests skip a fresh TCP+TLS handshake after idle."""
     try:
-        if cfg.stt_backend == "groq":
+        if cfg.stt_backend == "groq" or (cfg.stt_backend == "auto" and not _uses_gpu(cfg)):
             from selfscribe.stt import groq
 
             groq.warm()
-        if cfg.cleanup_backend == "haiku":
+        if cfg.cleanup_backend == "haiku" and not cfg.cleanup_paused:
             from selfscribe.cleanup import haiku
 
             haiku.warm()
@@ -262,20 +369,48 @@ def warm_connections(cfg: Config) -> None:
         log.debug("connection warm-up failed", exc_info=True)
 
 
-def _warm_local_model(cfg: Config) -> None:
-    """Load faster-whisper during idle listening so the first utterance
-    doesn't absorb the multi-second model init."""
-    try:
-        from selfscribe.stt.local import _get_model
+def _uses_gpu(cfg: Config) -> bool:
+    from selfscribe.stt import local, local_available
 
-        _get_model(cfg.local_model)
-        log.info("local whisper model %s ready", cfg.local_model)
-    except Exception:
-        log.debug("local model preload failed", exc_info=True)
+    return local_available() and cfg.local_device != "cpu" and local.gpu_available()
+
+
+def _warm_local_model(cfg: Config) -> None:
+    """Load the local model during idle listening so the first utterance
+    doesn't absorb the multi-second model init. Skipped when Groq is primary."""
+    if cfg.stt_backend == "groq" or (
+        cfg.stt_backend == "auto" and cfg.groq_api_key and not _uses_gpu(cfg)
+    ):
+        return
+    try:
+        from selfscribe.stt import local
+
+        log.info("speech model ready: %s", local.warm(cfg.local_model, cfg.local_device))
+    except Exception as exc:
+        notices.report("gpu", f"Local speech model failed to load, using the backup. {exc}")
+
+
+def _setup_logging() -> None:
+    """Always log to a file: the usual launches (shortcut, start at login,
+    packaged app) have no console. Echo to the console when there is one."""
+    path = data_dir() / "selfscribe.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handlers: list[logging.Handler] = [
+        logging.handlers.RotatingFileHandler(
+            path, maxBytes=1_000_000, backupCount=2, encoding="utf-8"
+        )
+    ]
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=handlers
+    )
+    for noisy in ("httpx", "faster_whisper"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def _log_to_file() -> bool:
-    """A bundled app (PyInstaller) has no console; log to a file instead."""
+    """Is this the packaged app (PyInstaller), with no console at all?"""
     return bool(getattr(sys, "frozen", False))
 
 
@@ -323,18 +458,7 @@ def _check_mac_permissions() -> None:
 
 
 def run(fake_audio: str | None = None, use_tray: bool = True, single_instance: bool = True) -> int:
-    log_kwargs: dict = {}
-    if _log_to_file():
-        from selfscribe.config import DEFAULT_CONFIG_DIR
-
-        DEFAULT_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        log_kwargs["filename"] = str(DEFAULT_CONFIG_DIR / "selfscribe.log")
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        datefmt="%H:%M:%S",
-        **log_kwargs,
-    )
+    _setup_logging()
     # Guard the real launcher (skip in --fake-audio dev/test runs) so
     # double-clicking the desktop icon can't stack a second hotkey listener.
     if single_instance and not fake_audio:
@@ -364,10 +488,7 @@ def run(fake_audio: str | None = None, use_tray: bool = True, single_instance: b
         except Exception:  # no mic yet: the first press retries the open
             log.warning("could not open the microphone yet", exc_info=True)
     app.start()
-    if cfg.stt_backend == "local":
-        threading.Thread(
-            target=_warm_local_model, args=(cfg,), daemon=True, name="selfscribe-warm"
-        ).start()
+    app.warm_local()
     print(
         f"selfscribe: listening — dictate={cfg.hotkey_dictate} "
         f"send={cfg.hotkey_send} mode={cfg.hotkey_mode} stt={cfg.stt_backend}",

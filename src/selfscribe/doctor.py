@@ -51,25 +51,37 @@ def check_vad() -> bool:
 
 
 def check_stt(cfg: Config) -> bool:
-    if cfg.stt_backend == "local":
-        try:
-            import faster_whisper  # noqa: F401
+    from selfscribe.stt import local_available
 
-            return _line(OK, "stt", f"local faster-whisper ready (model {cfg.local_model})")
-        except ImportError:
-            return _line(FAIL, "stt", "backend=local but faster-whisper missing — "
-                                      "pip install selfscribe[local]")
+    if cfg.stt_backend != "groq" and local_available():
+        from selfscribe.stt import local
+
+        name, device = local.resolve(cfg.local_model, cfg.local_device)
+        if cfg.stt_backend == "local" or device == "cuda" or not cfg.groq_api_key:
+            try:
+                return _line(OK, "stt", f"local model ready: {local.warm(name, device)}")
+            except Exception as exc:
+                return _line(FAIL, "stt", f"local model failed to load ({exc})")
+        _line(WARN, "stt", "auto: no usable GPU, so Groq comes first "
+                           "(NVIDIA card? pip install selfscribe[gpu])")
+    elif cfg.stt_backend == "local":
+        return _line(FAIL, "stt", "backend=local but faster-whisper missing: "
+                                  "pip install selfscribe[local]")
     if not cfg.groq_api_key:
         return _line(FAIL, "stt", "backend=groq but no key — set [keys].groq")
     try:
-        import numpy as np
+        import httpx
 
-        from selfscribe.audio import SAMPLE_RATE, Clip
-        from selfscribe.stt.groq import transcribe
-
-        clip = Clip(pcm=np.zeros(int(SAMPLE_RATE * 0.4), dtype=np.int16))
-        result = transcribe(clip, cfg.groq_api_key, timeout_s=10)
-        return _line(OK, "stt", f"groq reachable, key accepted ({result.ms:.0f}ms)")
+        # listing models checks the key without spending transcription quota
+        response = httpx.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {cfg.groq_api_key}"},
+            timeout=10,
+        )
+        if response.status_code == 401:
+            return _line(FAIL, "stt", "groq rejected the key (401): check [keys].groq")
+        response.raise_for_status()
+        return _line(OK, "stt", "groq reachable, key accepted")
     except Exception as exc:
         return _line(FAIL, "stt", f"groq check failed — {exc}")
 
@@ -82,9 +94,28 @@ def check_cleanup(cfg: Config) -> bool:
     if not cleanup_possible(cfg):
         return _line(OK, "cleanup", f"{cfg.cleanup_backend} configured but off everywhere")
     if cfg.cleanup_backend == "haiku":
-        if cfg.anthropic_api_key:
-            return _line(OK, "cleanup", "haiku (key present)")
-        return _line(FAIL, "cleanup", "backend=haiku but no key — set [keys].anthropic")
+        if not cfg.anthropic_api_key:
+            return _line(FAIL, "cleanup", "backend=haiku but no key — set [keys].anthropic")
+        try:
+            import httpx
+
+            from selfscribe.cleanup.haiku import ANTHROPIC_VERSION, MODELS_URL
+
+            response = httpx.get(
+                MODELS_URL,
+                headers={
+                    "x-api-key": cfg.anthropic_api_key,
+                    "anthropic-version": ANTHROPIC_VERSION,
+                },
+                timeout=10,
+            )
+        except Exception as exc:
+            return _line(FAIL, "cleanup", f"anthropic not reachable ({type(exc).__name__})")
+        if response.status_code == 401:
+            return _line(
+                FAIL, "cleanup", "anthropic rejected the key (401): check [keys].anthropic"
+            )
+        return _line(OK, "cleanup", "haiku, key accepted")
     try:
         import httpx
 

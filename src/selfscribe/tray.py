@@ -1,22 +1,31 @@
 """Tray icon + recording indicator.
 
 The app's mic icon (same art as the desktop/taskbar shortcut): blue tile =
-listening, red tile = recording, visible at a glance. The menu
+listening, red = recording, amber = something needs attention (the tooltip
+says what). The menu
 exposes the runtime switches (cleanup override, STT backend, hotkey mode)
 and Quit. Backend/cleanup changes just mutate the live Config (the pipeline
 reads it per utterance); hotkey-mode changes rebuild the listener via the
 callback the app provides.
 """
 
+import sys
 from collections.abc import Callable
 
+from selfscribe import notices
 from selfscribe.assets import render_icon
+from selfscribe.stt import local_available
 
 RECORDING_COLOR = (220, 50, 47, 255)
+PROBLEM_COLOR = (217, 119, 6, 255)
+# Win32 limits; pystray raises if a string is longer
+MAX_TITLE = 127
+MAX_POPUP = 255
 
 # Precomputed: set_recording runs on the hotkey listener thread.
 IDLE_IMAGE = render_icon(64)
 RECORDING_IMAGE = render_icon(64, bg=RECORDING_COLOR)
+PROBLEM_IMAGE = render_icon(64, bg=PROBLEM_COLOR)
 
 
 class Tray:
@@ -29,41 +38,65 @@ class Tray:
         self.cfg = cfg
         self.on_quit = on_quit
         self.on_mode_change = on_mode_change
+        self.on_backend_change: Callable[[], None] | None = None
+        self.on_copy_last: Callable[[], None] | None = None
+        self.on_retry_last: Callable[[], None] | None = None
         self.recording = False
         self._icon = None
 
     # --- state -----------------------------------------------------------
     def status_text(self) -> str:
         state = "RECORDING" if self.recording else "listening"
+        problem = notices.current()
+        if problem and not self.recording:
+            return f"SelfScribe: {problem}"
         cleanup = self.cfg.cleanup_override or "per-target"
         return (
             f"SelfScribe: {state} · {self.cfg.stt_backend} · "
             f"{self.cfg.hotkey_mode} · cleanup {cleanup}"
         )
 
+    def _image(self):
+        if self.recording:
+            return RECORDING_IMAGE
+        return PROBLEM_IMAGE if notices.current() else IDLE_IMAGE
+
     def _refresh(self, title: str | None = None) -> None:
         if self._icon is not None:
-            self._icon.icon = RECORDING_IMAGE if self.recording else IDLE_IMAGE
-            self._icon.title = title or self.status_text()
+            self._icon.icon = self._image()
+            self._icon.title = (title or self.status_text())[:MAX_TITLE]
 
     def set_recording(self, active: bool) -> None:
         self.recording = active
         self._refresh()
 
+    def on_notice(self, message: str | None) -> None:
+        """A problem appeared (popup) or cleared (None): update the icon."""
+        self._refresh()
+        if message and self._icon is not None:
+            if sys.platform == "darwin":
+                from selfscribe.macos import notify
+
+                notify(message)
+            else:
+                self._icon.notify(message[:MAX_POPUP], "SelfScribe")
+
     # --- menu actions ----------------------------------------------------
     def _set_backend(self, backend: str) -> None:
         error = None
+        has_local = local_available()
         if backend == "groq" and not self.cfg.groq_api_key:
             error = "no Groq key in config"
-        elif backend == "local":
-            try:
-                import faster_whisper  # noqa: F401
-            except ImportError:
-                error = "faster-whisper not installed"
+        elif backend == "local" and not has_local:
+            error = "faster-whisper not installed"
+        elif backend == "auto" and not (has_local or self.cfg.groq_api_key):
+            error = "needs a Groq key or faster-whisper"
         if error:
             self._refresh(title=f"SelfScribe: can't switch to {backend} — {error}")
             return
         self.cfg.stt_backend = backend
+        if self.on_backend_change:
+            self.on_backend_change()
         self._refresh()
 
     def _set_mode(self, mode: str) -> None:
@@ -86,10 +119,23 @@ class Tray:
             pystray.MenuItem(lambda item: self.status_text(), None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
+                "Copy last dictation", lambda: self.on_copy_last and self.on_copy_last()
+            ),
+            pystray.MenuItem(
+                "Retry last dictation", lambda: self.on_retry_last and self.on_retry_last()
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
                 "STT backend",
                 pystray.Menu(
                     pystray.MenuItem(
-                        "Groq (fast, cloud)",
+                        "Auto (GPU, then Groq)",
+                        lambda: self._set_backend("auto"),
+                        checked=lambda item: self.cfg.stt_backend == "auto",
+                        radio=True,
+                    ),
+                    pystray.MenuItem(
+                        "Groq (cloud)",
                         lambda: self._set_backend("groq"),
                         checked=lambda item: self.cfg.stt_backend == "groq",
                         radio=True,
@@ -126,7 +172,9 @@ class Tray:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", lambda: self._quit()),
         )
-        self._icon = pystray.Icon("selfscribe", IDLE_IMAGE, self.status_text(), menu)
+        self._icon = pystray.Icon(
+            "selfscribe", self._image(), self.status_text()[:MAX_TITLE], menu
+        )
         return self._icon
 
     def _quit(self) -> None:
