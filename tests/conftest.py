@@ -3,11 +3,17 @@ corpus used by the VAD tests and the SS-10 accuracy harness (cached on disk,
 gitignored, reproducible)."""
 
 import hashlib
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
+
+# Before any test (or app subprocess) runs: keep test rows out of the real
+# telemetry and log files.
+os.environ["SELFSCRIBE_DATA_DIR"] = tempfile.mkdtemp(prefix="selfscribe-test-")
 
 AUDIO_DIR = Path(__file__).parent / "harness" / "audio"
 
@@ -37,6 +43,16 @@ def synth_wav(text: str, name: str | None = None) -> Path:
             cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
         subprocess.run(cmd, check=True, capture_output=True, timeout=60)
     return path
+
+
+@pytest.fixture(autouse=True)
+def _clean_state():
+    from selfscribe import notices
+    from selfscribe.stt import groq
+
+    notices.reset()
+    notices.subscribe(None)
+    groq._blocked_until.clear()
 
 
 @pytest.fixture(scope="session")

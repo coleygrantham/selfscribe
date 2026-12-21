@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "selfscribe"
-version = "0.1.0"
+version = "0.3.0"
 description = "Self-hosted push-to-talk dictation: hotkey -> mic -> Whisper -> text at your cursor."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,7 +13,7 @@ dependencies = [
     "sounddevice>=0.4.6",
     "numpy>=1.26",
     "webrtcvad-wheels>=2.0.14",
-    "pynput>=1.7.6",
+    "pynput>=1.8",
     "pyperclip>=1.9.0",
     "pystray>=0.19.5",
     "Pillow>=10.0",
@@ -23,7 +23,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-local = ["faster-whisper>=1.0"]
+local = ["faster-whisper>=1.1"]
+# NVIDIA GPU: Whisper turbo locally in ~0.15 s
+gpu = ["faster-whisper>=1.1", "nvidia-cublas-cu12; sys_platform != 'darwin'"]
 dev = ["pytest>=8", "ruff>=0.4"]
 build = ["pyinstaller>=6.10"]
 

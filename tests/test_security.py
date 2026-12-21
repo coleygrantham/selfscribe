@@ -10,6 +10,7 @@ test_cleanup.test_live_ollama_cleanup_quality_and_locality.
 import logging
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -188,7 +189,7 @@ def test_live_session_leaves_no_secrets_or_audio_traces(tts_wav):
 
     env = dict(os.environ, SELFSCRIBE_CONFIG=str(cfg_path))
     proc = subprocess.Popen(
-        [str(REPO / ".venv" / "Scripts" / "python.exe"), "-m", "selfscribe", "run",
+        [sys.executable, "-m", "selfscribe", "run",
          "--fake-audio", str(wav), "--no-tray"],
         env=env,
         cwd=str(REPO),

@@ -66,11 +66,8 @@ def test_loop_survives_recorder_failure(monkeypatch):
     assert processed == []
 
     app._on_stop("send")  # next utterance works
-    import time
-
-    deadline = time.time() + 5
-    while time.time() < deadline and not processed:
-        time.sleep(0.05)
+    app._clips.put(None)
+    app._work(app._clips)
     assert processed == ["send"]
 
 
@@ -127,7 +124,7 @@ def test_live_forced_transcription_error_keeps_listening(tts_wav):
     )
     env = dict(os.environ, SELFSCRIBE_CONFIG=str(bad_cfg))
     proc = subprocess.Popen(
-        [os.path.join(".venv", "Scripts", "python.exe"), "-m", "selfscribe", "run",
+        [sys.executable, "-m", "selfscribe", "run",
          "--fake-audio", str(wav), "--no-tray"],
         env=env,
         cwd=str(Path(__file__).parents[1]),

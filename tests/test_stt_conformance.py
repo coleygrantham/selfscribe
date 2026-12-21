@@ -56,6 +56,16 @@ def test_vocab_fuzzy_can_be_disabled():
     assert apply_vocab_fixes("coley said hi", vocab, fuzzy=False) == "Coley said hi"
 
 
+def test_vocab_never_fix_protects_real_names():
+    from selfscribe.stt import apply_vocab_fixes
+
+    cfg = Config()
+    out = apply_vocab_fixes(
+        "Corey and Foley met Cooley", cfg.vocab, never_fix=cfg.vocab_never_fix
+    )
+    assert out == "Corey and Foley met Coley"
+
+
 def test_vocab_special_char_terms_never_rewrite_ordinary_words():
     from selfscribe.stt import apply_vocab_fixes
 
@@ -83,7 +93,9 @@ def test_get_transcriber_switches_on_config_only(monkeypatch):
     monkeypatch.setattr(
         local_mod,
         "transcribe",
-        lambda clip, model, initial_prompt="": seen.append("local") or Transcript("l", 1, "local"),
+        lambda clip, model, initial_prompt="", **kw: (
+            seen.append("local") or Transcript("l", 1, "local")
+        ),
     )
     assert get_transcriber(Config(groq_api_key="k"))(None).backend == "groq"
     assert get_transcriber(Config(stt_backend="local"))(None).backend == "local"
@@ -107,7 +119,7 @@ def test_conformance_both_backends(backend, speech_clip):
     cfg.stt_backend = backend
     result = get_transcriber(cfg)(speech_clip)
     assert isinstance(result, Transcript)
-    assert result.backend == backend
+    assert result.backend == backend or (backend, result.backend) == ("local", "gpu")
     assert result.ms > 0
     assert "quick brown fox" in result.text.lower()
     print(f"\n{backend}: {result.ms:.0f}ms -> {result.text!r}")
@@ -116,9 +128,9 @@ def test_conformance_both_backends(backend, speech_clip):
 @pytest.mark.live
 def test_local_inference_is_offline(speech_clip):
     """AC: with the network off, local dictation still transcribes."""
-    from selfscribe.stt.local import _get_model
+    from selfscribe.stt.local import _get_model, resolve
 
-    _get_model("base.en")  # warm the cache (may download once)
+    _get_model(*resolve("auto", "auto"))  # warm the cache (may download once)
 
     real_socket = socket.socket
 
@@ -145,7 +157,9 @@ def test_groq_failure_falls_back_to_local(monkeypatch):
 
     monkeypatch.setattr(groq_mod, "transcribe", groq_down)
     monkeypatch.setattr(
-        local_mod, "transcribe", lambda clip, model, initial_prompt="": Transcript("l", 1, "local")
+        local_mod,
+        "transcribe",
+        lambda clip, model, initial_prompt="", **kw: Transcript("l", 1, "local"),
     )
     monkeypatch.setattr(stt, "local_available", lambda: True)
     assert get_transcriber(Config(groq_api_key="k"))(None).backend == "local"

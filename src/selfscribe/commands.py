@@ -20,6 +20,21 @@ _COMMANDS: list[tuple[tuple[str, ...], str]] = [
     (("code", "block"), "CODE"),
 ]
 FENCE = "```"
+# Whisper punctuates commands like any phrase: "First, new line, second."
+_PUNCT = ".,!?;:"
+# "a new line of holsters", "the code block below": talking about it, not to us
+_DETERMINERS = frozenset(
+    "a an the this that these those some our my your their his her its each every "
+    "another brand whole entire".split()
+)
+
+
+def _is_prose(name: str, before: str, last: str, after: str) -> bool:
+    """Is a matched phrase ordinary speech rather than a command?"""
+    if name in ("NEWLINE", "PARAGRAPH", "CODE"):
+        bare_ending = last[-1] not in _PUNCT
+        return before in _DETERMINERS or (bare_ending and after == "of")
+    return False
 
 
 def _tokenize(text: str) -> list[tuple[str, str]]:
@@ -32,7 +47,15 @@ def _tokenize(text: str) -> list[tuple[str, str]]:
     while i < n:
         for phrase, name in _COMMANDS:
             end = i + len(phrase)
-            if tuple(lower[i:end]) == phrase:
+            # punctuation is only allowed after the phrase's last word
+            heard = (*lower[i : end - 1], *(w.rstrip(_PUNCT) for w in lower[end - 1 : end]))
+            if heard == phrase and not _is_prose(
+                name,
+                # words of a previous command ("scratch that, new line") don't count
+                lower[i - 1] if events and events[-1][0] == "WORD" else "",
+                lower[end - 1],
+                lower[end] if end < n else "",
+            ):
                 events.append((name, " ".join(words[i:end])))
                 i = end
                 break
@@ -62,7 +85,8 @@ def apply_commands(text: str, enabled: bool = True) -> str:
 
     def flush() -> None:
         if current:
-            append_line(" ".join(current))
+            # "First line, new line" leaves a dangling comma at the break
+            append_line(" ".join(current).rstrip(",;"))
             current.clear()
 
     def flush_code_line() -> None:

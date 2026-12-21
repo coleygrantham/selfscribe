@@ -27,7 +27,9 @@ def test_scratch_that_deletes_back_to_previous_boundary():
     # scratch that at the very start is a no-op on an empty buffer
     assert apply_commands("scratch that hello") == "hello"
     # only the current segment is scratched, not text before a newline
-    assert apply_commands("keep this new line drop this scratch that final") == "keep this\nfinal"
+    assert apply_commands("keep it new line drop this scratch that final") == "keep it\nfinal"
+    # after "this" only a pause makes it a command: a wrong guess must not eat words
+    assert apply_commands("Keep this, new line, next.") == "Keep this\nnext."
 
 
 def test_code_block_wraps_fenced():
@@ -58,7 +60,38 @@ def test_command_words_inside_larger_words_are_not_matched():
 
 
 def test_whitespace_is_normalized_around_commands():
-    assert apply_commands("a   new line   b") == "a\nb"
+    assert apply_commands("x   new line   y") == "x\ny"
+
+
+@pytest.mark.parametrize(
+    "heard, expected",
+    [
+        ("First line, new line, second line.", "First line\nsecond line."),
+        ("Hello there. New line. Second line.", "Hello there.\nSecond line."),
+        ("Intro. New paragraph. Body.", "Intro.\n\nBody."),
+        ("First idea. Scratch that. Second idea.", "Second idea."),
+        ("Wrong. Scratch that, new line. Right.", "Right."),
+        ("Code block. x = 1. End code block.", "```\nx = 1.\n```"),
+    ],
+)
+def test_commands_survive_whisper_punctuation(heard, expected):
+    assert apply_commands(heard) == expected
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "We launched a new line of holsters.",
+        "It starts a new paragraph there.",
+        "Look at the code block below.",
+        "This is a brand new line.",
+        "I love this new line.",
+        "That new paragraph reads well.",
+        "Some new line items were added.",
+    ],
+)
+def test_prose_is_not_a_command(prose):
+    assert apply_commands(prose) == prose
 
 
 def test_multiple_commands_in_sequence():

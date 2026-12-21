@@ -28,6 +28,7 @@ STALE_S = 2.0  # no audio callback for this long -> reopen the stream
 class Clip:
     pcm: np.ndarray  # int16 mono
     samplerate: int = SAMPLE_RATE
+    released_at: float | None = None  # time.perf_counter() at key release
 
     @property
     def duration_ms(self) -> float:

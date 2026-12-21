@@ -1,4 +1,4 @@
-"""Cleanup via Claude Haiku 4.5 — fast, cheap, low temperature."""
+"""Cleanup via Claude Haiku 5.5: fast and cheap, thinking off for latency."""
 
 import httpx
 
@@ -7,11 +7,14 @@ from selfscribe.cleanup import (
     EXAMPLE_OUT,
     SYSTEM_PROMPT,
     CleanupError,
+    CleanupKeyError,
     wrap_transcript,
 )
 
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
-MODEL = "claude-haiku-4-5-20251001"
+MODEL = "claude-haiku-5-5"
+MODELS_URL = "https://api.anthropic.com/v1/models"
+KEEPALIVE_S = 120.0  # httpx drops idle connections after 5 s, mid-dictation
 ANTHROPIC_VERSION = "2023-06-01"
 
 _client: httpx.Client | None = None
@@ -21,7 +24,9 @@ def _get_client() -> httpx.Client:
     """Keep-alive client: skips the TCP+TLS handshake on repeat utterances."""
     global _client
     if _client is None:
-        _client = httpx.Client(timeout=15.0)
+        _client = httpx.Client(
+            timeout=15.0, limits=httpx.Limits(keepalive_expiry=KEEPALIVE_S)
+        )
     return _client
 
 
@@ -32,7 +37,7 @@ def warm() -> None:
 
 def clean(text: str, api_key: str, timeout_s: float = 15.0) -> str:
     if not api_key:
-        raise CleanupError("Anthropic API key missing — set [keys].anthropic in your config.")
+        raise CleanupKeyError("Anthropic API key missing: set [keys].anthropic in your config.")
     response = _get_client().post(
         ANTHROPIC_URL,
         headers={
@@ -43,7 +48,7 @@ def clean(text: str, api_key: str, timeout_s: float = 15.0) -> str:
         json={
             "model": MODEL,
             "max_tokens": max(1024, len(text)),
-            "temperature": 0.0,
+            "thinking": {"type": "disabled"},
             "system": SYSTEM_PROMPT,
             "messages": [
                 {"role": "user", "content": wrap_transcript(EXAMPLE_IN)},
@@ -54,10 +59,14 @@ def clean(text: str, api_key: str, timeout_s: float = 15.0) -> str:
         timeout=timeout_s,
     )
     if response.status_code == 401:
-        raise CleanupError("Anthropic rejected the API key (401) — check [keys].anthropic.")
+        raise CleanupKeyError("Anthropic rejected the API key (401): check [keys].anthropic.")
     if response.status_code >= 400:
         raise CleanupError(f"Cleanup failed ({response.status_code}): {response.text[:200]}")
-    blocks = response.json().get("content", [])
+    body = response.json()
+    stop = body.get("stop_reason") or "end_turn"
+    if stop != "end_turn":  # cut off or declined: the raw words are safer
+        raise CleanupError(f"Cleanup stopped early ({stop}).")
+    blocks = body.get("content", [])
     cleaned = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
     if not cleaned:
         raise CleanupError("Cleanup returned empty text.")

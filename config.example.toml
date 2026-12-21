@@ -11,9 +11,11 @@ dictate_send = "ctrl+alt+windows" # speak -> raw text at cursor -> Enter (Claude
 mode = "hold"                     # "hold" = push-to-talk; "toggle" = press to start/stop
 
 [stt]
-backend = "groq"        # "groq" (fast, ~cents/hr) | "local" (faster-whisper: free, offline)
+backend = "groq"        # "groq" (cloud) | "local" (faster-whisper: free, never uploads)
+                        # "auto": your NVIDIA GPU, then Groq, then CPU (best with the gpu extra)
 groq_model = "whisper-large-v3-turbo"  # or "whisper-large-v3": better proper nouns, ~3x the cost
-local_model = "base.en" # faster-whisper model when backend = "local" (also the Groq-failure fallback)
+local_model = "auto"    # auto = large-v3-turbo on a GPU, base.en on CPU; or any faster-whisper model
+local_device = "auto"   # "auto" | "cuda" | "cpu"
 
 [audio]
 # true: the mic stream stays open while SelfScribe runs, so recording starts
@@ -56,6 +58,8 @@ terms = [
 # (fixes 'Cooley' -> 'Coley'); a rare real near-miss name (e.g. 'Corey')
 # would also be rewritten. Set false to only repair exact case/spacing.
 fuzzy = true
+# Real names fuzzy repair must leave alone.
+never_fix = ["Corey", "Cory", "Foley"]
 
 [commands]
 # Structural dictation commands on the general dictate path (never the

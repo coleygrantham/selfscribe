@@ -36,7 +36,7 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "SelfScribe",
         "CFBundleDisplayName": "SelfScribe",
-        "CFBundleShortVersionString": "0.1.0",
+        "CFBundleShortVersionString": "0.3.0",
         "LSMinimumSystemVersion": "12.0",
         # Menu-bar app: no Dock icon, lives in the menu bar like the Windows tray.
         "LSUIElement": True,
