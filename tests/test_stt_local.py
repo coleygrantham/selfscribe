@@ -114,3 +114,30 @@ def test_live_gpu_is_fast_and_accurate(tts_wav):
     assert out.backend == "gpu" and "quick brown fox" in out.text.lower()
     print(f"\ngpu: {out.ms:.0f}ms")
     assert out.ms < 1500
+
+
+def test_forced_gpu_is_not_retried_after_it_fails(models):
+    models["cuda"].error = RuntimeError("CUDA out of memory")
+    for _ in range(2):
+        assert local.transcribe(CLIP, device="cuda").text == "from cpu"
+    assert len([u for u in models["used"] if u[1] == "cuda"]) == 1
+
+
+def test_only_a_missing_model_triggers_a_download(monkeypatch):
+    faster_whisper = pytest.importorskip("faster_whisper")
+    calls = []
+    failure = RuntimeError("CUDA out of memory")
+
+    def load(name, local_files_only=False, **kw):
+        calls.append(local_files_only)
+        if local_files_only:
+            raise failure
+        return "downloaded"
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", load)
+    monkeypatch.setattr(local, "_models", {})
+    with pytest.raises(RuntimeError, match="out of memory"):
+        local._get_model("base.en")
+    assert calls == [True]
+    failure = FileNotFoundError("not in the cache")
+    assert local._get_model("base.en") == "downloaded"

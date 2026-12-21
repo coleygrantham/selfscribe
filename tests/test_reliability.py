@@ -91,6 +91,46 @@ def test_failed_dictation_can_be_retried_to_clipboard(monkeypatch):
     assert copied == ["saved it", "saved it"]
 
 
+def test_retry_recovers_every_failed_clip_not_the_newest_recording(monkeypatch):
+    import threading
+
+    copied, done, down = [], threading.Event(), [True]
+    monkeypatch.setattr(app_module, "soft_cue", lambda: None)
+    monkeypatch.setattr(app_module, "_copy_for_user", copied.append)
+
+    def transcribe(c, cfg):
+        if down[0]:
+            raise TranscriptionError("Groq unreachable.")
+        return Transcript(f"clip {c.released_at:.0f}", 1.0, "gpu")
+
+    monkeypatch.setattr(app_module, "transcribe_clip", transcribe)
+    app = App(Config(groq_api_key="k"))
+    clips = [clip() for _ in range(3)]
+    for n, c in enumerate(clips):
+        c.released_at = float(n)
+    app._process(clips[0], "send")
+    app._process(clips[1], "send")
+    app.last_clip = (clips[2], "send")  # recorded meanwhile
+    down[0] = False
+    notices.subscribe(lambda m: m and done.set())
+    app.retry_last()
+    assert done.wait(5)
+    assert copied == ["clip 0\nclip 1"] and not app.failed
+
+
+def test_clips_are_processed_in_the_order_they_were_spoken():
+    import queue
+    import time
+
+    jobs, order = queue.SimpleQueue(), []
+    jobs.put((lambda n: (time.sleep(0.05), order.append(n)), 1))
+    jobs.put((lambda n: 1 / 0, 2))  # a crash must not stop the worker
+    jobs.put((order.append, 3))
+    jobs.put(None)
+    App._work(jobs)
+    assert order == [1, 3]
+
+
 # --- privacy ------------------------------------------------------------------
 def test_dictated_text_never_reaches_the_log(monkeypatch, caplog):
     monkeypatch.setattr(

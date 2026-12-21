@@ -82,6 +82,8 @@ def resolve(model: str, device: str) -> tuple[str, str]:
     """(model name, 'cuda' | 'cpu') for the configured values."""
     if device == "auto":
         device = "cuda" if gpu_available() else "cpu"
+    elif _gpu is False:  # it already failed once: don't pay for that every time
+        device = "cpu"
     if model == "auto":
         model = GPU_MODEL if device == "cuda" else CPU_MODEL
     return model, device
@@ -105,7 +107,11 @@ def _get_model(name: str, device: str = "cpu"):
             }
             try:  # from disk first: no Hugging Face round trip, works offline
                 _models[key] = WhisperModel(name, local_files_only=True, **kwargs)
-            except Exception:
+            except Exception as exc:
+                # only a missing model is worth a download, not a broken GPU
+                missing = isinstance(exc, FileNotFoundError) or "unable to open" in str(exc).lower()
+                if not missing:
+                    raise
                 log.info("downloading speech model %s", name)
                 _models[key] = WhisperModel(name, **kwargs)
         return _models[key]

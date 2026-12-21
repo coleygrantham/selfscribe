@@ -66,11 +66,8 @@ def test_loop_survives_recorder_failure(monkeypatch):
     assert processed == []
 
     app._on_stop("send")  # next utterance works
-    import time
-
-    deadline = time.time() + 5
-    while time.time() < deadline and not processed:
-        time.sleep(0.05)
+    app._clips.put(None)
+    app._work(app._clips)
     assert processed == ["send"]
 
 

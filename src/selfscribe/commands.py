@@ -24,7 +24,8 @@ FENCE = "```"
 _PUNCT = ".,!?;:"
 # "a new line of holsters", "the code block below": talking about it, not to us
 _DETERMINERS = frozenset(
-    "a an the our my your their his her its each every another brand whole entire".split()
+    "a an the this that these those some our my your their his her its each every "
+    "another brand whole entire".split()
 )
 
 

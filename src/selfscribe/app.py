@@ -2,11 +2,12 @@
 
 Hotkey callbacks arrive on the pynput hook thread, which only queues them: a
 slow callback there lags every keystroke on the PC. One worker starts and
-stops the recorder in order; each finished clip gets its own thread. Only the
+stops the recorder in order; another handles finished clips, also in order. Only the
 'send' target presses Enter. Any per-utterance failure is a soft cue + log
 line, never a crash — the loop keeps listening.
 """
 
+import collections
 import logging
 import logging.handlers
 import queue
@@ -163,6 +164,8 @@ class App:
         self._control: queue.SimpleQueue = queue.SimpleQueue()
         # Memory only, for the tray's "Copy last" and "Retry last"
         self.last_clip: tuple[Clip, str] | None = None
+        self.failed: collections.deque[tuple[Clip, str]] = collections.deque(maxlen=5)
+        self._clips: queue.SimpleQueue = queue.SimpleQueue()
         self.last_text: str | None = None
         self.listener = self._build_listener(cfg.hotkey_mode)
 
@@ -227,9 +230,7 @@ class App:
             return
         clip.released_at = released_at
         self.last_clip = (clip, target)
-        threading.Thread(
-            target=self._process, args=(clip, target), daemon=True, name="selfscribe-clip"
-        ).start()
+        self._clips.put((self._process, clip, target))
 
     def _process(self, clip: Clip, target: str) -> None:
         try:
@@ -239,10 +240,12 @@ class App:
             notices.clear("dictation")
         except TranscriptionError as exc:
             log.error("[%s] %s", target, exc)
+            self.failed.append((clip, target))
             notices.report("dictation", f"{exc} {RETRY_HINT}")
             soft_cue()
         except Exception:
             log.exception("[%s] unexpected failure — still listening", target)
+            self.failed.append((clip, target))
             notices.report("dictation", f"That dictation failed. {RETRY_HINT}")
             soft_cue()
 
@@ -255,28 +258,37 @@ class App:
             notices.info("Nothing dictated yet.")
 
     def retry_last(self) -> None:
-        """Tray: transcribe the last recording again. The result goes to the
-        clipboard, because opening the menu moved focus off the text field."""
-        if self.last_clip is None:
+        """Tray: transcribe every dictation that failed, or else the last one,
+        again. The result goes to the clipboard, because opening the menu moved
+        focus off the text field."""
+        if self.last_clip is None and not self.failed:
             notices.info("Nothing recorded yet.")
             return
-        clip, target = self.last_clip
-
-        def deliver(text: str, press_enter: bool = False) -> None:
-            _copy_for_user(text)
 
         def work() -> None:
-            try:
-                with self._process_lock:
-                    text = process_clip(clip, target, self.cfg, inject=deliver)
-            except Exception as exc:
-                log.warning("retry failed: %s", exc)
-                notices.info(f"Retry failed. {exc}")
+            texts, error = [], None
+            with self._process_lock:
+                clips = list(self.failed) or [self.last_clip]
+                for item in clips:
+                    try:
+                        text = process_clip(*item, self.cfg, inject=lambda t, press_enter: None)
+                    except Exception as exc:
+                        log.warning("retry failed: %s", exc)
+                        error = exc
+                        break  # the rest would hit the same problem; they stay queued
+                    if item in self.failed:
+                        self.failed.remove(item)
+                    if text:
+                        texts.append(text)
+            if texts:
+                self.last_text = "\n".join(texts)
+                _copy_for_user(self.last_text)
+            if error is not None:
+                got = "Copied some of it, but the rest failed." if texts else "Retry failed."
+                notices.info(f"{got} {error}")
                 return
-            if text:
-                self.last_text = text
-                notices.clear("dictation")
-            notices.info("Copied. Paste it where you want it." if text else "No speech found.")
+            notices.clear("dictation")
+            notices.info("Copied. Paste it where you want it." if texts else "No speech found.")
 
         threading.Thread(target=work, daemon=True, name="selfscribe-retry").start()
 
@@ -285,29 +297,33 @@ class App:
             target=_warm_local_model, args=(self.cfg,), daemon=True, name="selfscribe-warm"
         ).start()
 
-    def _control_loop(self) -> None:
-        while (item := self._control.get()) is not None:
-            action, target = item
+    @staticmethod
+    def _work(jobs: queue.SimpleQueue) -> None:
+        """Run (function, *args) jobs strictly in order until None arrives."""
+        while (job := jobs.get()) is not None:
+            action, *args = job
             try:
-                action(target)
+                action(*args)
             except Exception:
-                log.exception("recorder control failed")
+                log.exception("background job failed")
 
     def start(self) -> None:
-        threading.Thread(
-            target=self._control_loop, daemon=True, name="selfscribe-control"
-        ).start()
+        for name, jobs in (("control", self._control), ("clips", self._clips)):
+            threading.Thread(
+                target=self._work, args=(jobs,), daemon=True, name=f"selfscribe-{name}"
+            ).start()
         self.listener.start()
 
     def stop(self) -> None:
         self.listener.stop()
         self._control.put(None)
+        self._clips.put(None)
 
 
 def _copy_for_user(text: str) -> None:
-    import pyperclip
+    from selfscribe.inject import _default_clipboard
 
-    pyperclip.copy(text)
+    _default_clipboard().copy(text)  # stays out of Win+V history and cloud sync
 
 
 class FakeRecorder(Recorder):

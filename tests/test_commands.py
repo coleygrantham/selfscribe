@@ -27,7 +27,9 @@ def test_scratch_that_deletes_back_to_previous_boundary():
     # scratch that at the very start is a no-op on an empty buffer
     assert apply_commands("scratch that hello") == "hello"
     # only the current segment is scratched, not text before a newline
-    assert apply_commands("keep this new line drop this scratch that final") == "keep this\nfinal"
+    assert apply_commands("keep it new line drop this scratch that final") == "keep it\nfinal"
+    # after "this" only a pause makes it a command: a wrong guess must not eat words
+    assert apply_commands("Keep this, new line, next.") == "Keep this\nnext."
 
 
 def test_code_block_wraps_fenced():
@@ -83,6 +85,9 @@ def test_commands_survive_whisper_punctuation(heard, expected):
         "It starts a new paragraph there.",
         "Look at the code block below.",
         "This is a brand new line.",
+        "I love this new line.",
+        "That new paragraph reads well.",
+        "Some new line items were added.",
     ],
 )
 def test_prose_is_not_a_command(prose):
