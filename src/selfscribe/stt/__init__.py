@@ -74,8 +74,28 @@ def _term_pattern(term: str) -> str | None:
     return r"\b" + r"\s?".join(re.escape(p) for p in parts) + r"\b"
 
 
+def apply_replacements(text: str, replace: dict[str, str]) -> str:
+    """Swap known mishearings ("pain 2" -> "pane 2"): whole words, any case,
+    longest phrase first. One pass, so a result is never replaced again."""
+    if not replace:
+        return text
+    by_lower = {" ".join(k.lower().split()): v for k, v in replace.items()}
+    phrases = sorted(by_lower, key=len, reverse=True)
+    body = "|".join(r"\s+".join(map(re.escape, p.split())) for p in phrases)
+    return re.sub(
+        rf"(?<!\w)(?:{body})(?!\w)",
+        lambda m: by_lower[" ".join(m.group(0).lower().split())],
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
 def apply_vocab_fixes(
-    text: str, vocab: list[str], fuzzy: bool = True, never_fix: Iterable[str] = ()
+    text: str,
+    vocab: list[str],
+    fuzzy: bool = True,
+    never_fix: Iterable[str] = (),
+    replace: dict[str, str] | None = None,
 ) -> str:
     """Deterministic post-STT repair toward the exact configured term forms.
 
@@ -86,8 +106,9 @@ def apply_vocab_fixes(
     lowercase words are never touched. The fuzzy pass trades a rare false
     positive for reliable proper-noun repair: list real names it should leave
     alone in [vocab].never_fix, or turn it off with [vocab].fuzzy = false.
-    Zero latency, any backend.
+    Zero latency, any backend. [vocab.replace] mishearings are swapped first.
     """
+    text = apply_replacements(text, replace or {})
     for term in vocab:
         pattern = _term_pattern(term)
         if pattern:
@@ -174,7 +195,11 @@ def get_transcriber(cfg) -> Callable[..., Transcript]:
     def transcribe_with_vocab(clip) -> Transcript:
         transcript = run(clip, cfg, prompt)
         transcript.text = apply_vocab_fixes(
-            transcript.text, cfg.vocab, fuzzy=cfg.vocab_fuzzy, never_fix=cfg.vocab_never_fix
+            transcript.text,
+            cfg.vocab,
+            fuzzy=cfg.vocab_fuzzy,
+            never_fix=cfg.vocab_never_fix,
+            replace=cfg.vocab_replace,
         )
         return transcript
 

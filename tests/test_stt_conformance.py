@@ -190,3 +190,17 @@ def test_groq_model_comes_from_config(monkeypatch):
     )
     get_transcriber(Config(groq_api_key="k", groq_model="whisper-large-v3"))(None)
     assert seen["model"] == "whisper-large-v3"
+
+
+def test_vocab_replace_swaps_whole_phrases_once():
+    from selfscribe.stt import apply_vocab_fixes
+
+    fixes = {"pain 2": "pane 2", "clawed": "Claude", "clawed code": "Claude Code"}
+
+    def fix(text):
+        return apply_vocab_fixes(text, ["Coley"], replace=fixes)
+
+    assert fix("Have Pain 2 review it.") == "Have pane 2 review it."
+    assert fix("Open Clawed  Code, then clawed.") == "Open Claude Code, then Claude."
+    assert fix("my back pain, pain 25, declawed") == "my back pain, pain 25, declawed"
+    assert apply_vocab_fixes("pain 2", []) == "pain 2"

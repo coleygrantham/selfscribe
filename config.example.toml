@@ -61,6 +61,11 @@ fuzzy = true
 # Real names fuzzy repair must leave alone.
 never_fix = ["Corey", "Cory", "Foley"]
 
+# Phrases Whisper mishears, and what you meant. Whole words, any case.
+# [vocab.replace]
+# "clawed" = "Claude"
+# "pain 2" = "pane 2"
+
 [commands]
 # Structural dictation commands on the general dictate path (never the
 # Claude Code send path). Say the phrase and it becomes document structure:
