@@ -107,7 +107,11 @@ def process_clip(clip: Clip, target: str, cfg: Config, inject=inject_text) -> st
 
         # the cleanup LLM may re-case vocab terms; repair the final text too
         text = apply_vocab_fixes(
-            text, cfg.vocab, fuzzy=cfg.vocab_fuzzy, never_fix=cfg.vocab_never_fix
+            text,
+            cfg.vocab,
+            fuzzy=cfg.vocab_fuzzy,
+            never_fix=cfg.vocab_never_fix,
+            replace=cfg.vocab_replace,
         )
     text = sanitize_for_injection(text)
     if not text:

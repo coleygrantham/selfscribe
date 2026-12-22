@@ -65,6 +65,7 @@ class Config:
     vocab: list[str] = field(default_factory=lambda: list(DEFAULT_VOCAB))
     vocab_fuzzy: bool = True  # edit-distance-1 repair of capitalized tokens
     vocab_never_fix: list[str] = field(default_factory=lambda: list(DEFAULT_NEVER_FIX))
+    vocab_replace: dict[str, str] = field(default_factory=dict)  # heard -> meant
 
     commands_enabled: bool = True  # structural dictation commands (dictate path)
 
@@ -152,6 +153,7 @@ def load_config(path: Path | None = None) -> Config:
         ("vocab", "vocab", "terms", list),
         ("vocab_never_fix", "vocab", "never_fix", list),
         ("vocab_fuzzy", "vocab", "fuzzy", bool),
+        ("vocab_replace", "vocab", "replace", dict),
         ("commands_enabled", "commands", "enabled", bool),
     ]:
         value = _get(raw, section, key, expected, path)
@@ -195,6 +197,8 @@ def _validate(cfg: Config, path: Path) -> None:
     for key, values in (("terms", cfg.vocab), ("never_fix", cfg.vocab_never_fix)):
         if not all(isinstance(t, str) for t in values):
             raise ConfigError(f"Config error: [vocab].{key} must be a list of strings in {path}")
+    if not all(k.strip() and isinstance(v, str) for k, v in cfg.vocab_replace.items()):
+        raise ConfigError(f"Config error: [vocab.replace] must map text to text in {path}")
 
     needs_groq = cfg.stt_backend == "groq" or (
         cfg.stt_backend == "auto" and importlib.util.find_spec("faster_whisper") is None

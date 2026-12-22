@@ -173,3 +173,12 @@ def test_audio_and_groq_model_options(tmp_path):
     defaults = Config()
     assert defaults.keep_mic_open is True
     assert defaults.groq_model == "whisper-large-v3-turbo"
+
+
+def test_vocab_replace_is_parsed_and_checked(tmp_path):
+    good = '[keys]\ngroq="g"\n\n[vocab.replace]\n"pain 2" = "pane 2"\n'
+    cfg = load_config(write(tmp_path, good))
+    assert cfg.vocab_replace == {"pain 2": "pane 2"}
+    assert "SelfScribe" in cfg.vocab  # terms keep their defaults
+    with pytest.raises(ConfigError, match="vocab.replace"):
+        load_config(write(tmp_path, good.replace('"pane 2"', "2")))
